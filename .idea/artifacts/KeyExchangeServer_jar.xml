@@ -1,0 +1,10 @@
+<component name="ArtifactManager">
+  <artifact type="jar" name="KeyExchangeServer:jar">
+    <output-path>$PROJECT_DIR$/out/artifacts/KeyExchangeServer_jar</output-path>
+    <root id="archive" name="KeyExchangeServer.jar">
+      <element id="module-output" name="KeyExchangeServer" />
+      <element id="extracted-dir" path="$USER_HOME$/Downloads/bcprov-jdk18on-1.83.jar" path-in-jar="/" />
+      <element id="extracted-dir" path="$USER_HOME$/Downloads/bcutil-jdk18on-1.83.jar" path-in-jar="/" />
+    </root>
+  </artifact>
+</component>
