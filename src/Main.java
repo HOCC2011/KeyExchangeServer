@@ -4,8 +4,10 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.DocumentBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.w3c.dom.Document;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.RSAPublicKey;
 import java.util.Arrays;
 import org.w3c.dom.Element;
 import java.io.ByteArrayInputStream;
@@ -30,6 +32,19 @@ public class Main {
     // 16-byte key for AES-128
     static byte[] AESKey = new byte[]{0x66, 0x73, (byte) 0x98, (byte) 0xA6, (byte) 0xB3, 0x09, 0x6E, (byte) 0xE5, 0x33, 0x6C, (byte) 0x80, (byte) 0x95, 0x12, 0x77, (byte) 0xD7, 0x50};
 
+    private static final List<String> GOOGLE_ROOT_CERTS_HEX = List.of("30820222308201A8A00302010202110084A9D0297B0EB58AE7FF0E80DE760605300A06082A8648CE3D0403033052311C301A06035504030C134B6579204174746573746174696F6E204341313110300E060355040B0C07416E64726F696431133011060355040A0C0A476F6F676C65204C4C43310B3009060355040613025553301E170D3235303731373232333231385A170D3335303731353232333231385A3052311C301A06035504030C134B6579204174746573746174696F6E204341313110300E060355040B0C07416E64726F696431133011060355040A0C0A476F6F676C65204C4C43310B30090603550406130255533076301006072A8648CE3D020106052B810400220362000423DA23714EDF3E5B050A3C72E8846ACE078EA0AD1BF98B15F453D0CB08B2C3C110453909F6EDEAC1F9C8E031A848B941A829535C97E07C2719BECEB416290D3079EEE1F911CCE6DF803914D8A3577B34FDFD143E5EF36C9713C7AC70A8C211ABA3423040300F0603551D130101FF040530030101FF300E0603551D0F0101FF040403020106301D0603551D0E041604145232BB2CFB46439BDCD681A90E6566E03441EA40300A06082A8648CE3D0403030368003065023044DF8CF3BF1F0A91791D824BBA74656A03FCB1ECEA10E2E36DA8A627C71146982F1C06953F522DD8E4569CF4514391E70231008A06CB118A447553A6AA46445889B5010E393A7FFACD46731798B91DB387FF34950CAEF6F0050A3E84E005DCFA8B2646");
+
+    private static final String BC_PROVIDER = BouncyCastleProvider.PROVIDER_NAME;
+
+    private static final String KEY_ATTESTATION_OID = "1.3.6.1.4.1.11129.2.1.17";
+
+    // SecurityLevel enum values: Software = 0, TrustedEnvironment = 1, StrongBox = 2
+    private static final int SECURITY_LEVEL_STRONGBOX = 2;
+
+    // AuthorizationList tag index for RootOfTrust
+    private static final int TAG_AUTH_ROOT_OF_TRUST = 704;
+
+    // Keymaster / KeyMint tag & enum constants (replace with your project's constants if defined elsewhere)
     private static final int GCM_TAG_SIZE = 128;
     private static final long KM_KEY_FORMAT_RAW = 3L;
 
@@ -98,7 +113,7 @@ public class Main {
                     }
 
                     // Create the Secure Wrapped Package
-                    if (isSecureEnvironment(cert) == true){
+                    if (isSecureEnvironment(cert, rsaHex)){
                         String response = requestWrappedMasterKey(rsaHex, AESKey);
                         exchange.sendResponseHeaders(200, response.length());
                         OutputStream os = exchange.getResponseBody();
@@ -121,6 +136,264 @@ public class Main {
         }
     }
 
+    //Wrap key verification
+    private static PublicKey parseRsaPublicKey(byte[] keyBytes) throws Exception {
+        Log.c("parseRsaPublicKey: enter, keyBytes.length=" + (keyBytes == null ? "null" : keyBytes.length));
+        KeyFactory keyFactory = KeyFactory.getInstance("RSA", BC_PROVIDER);
+
+        try {
+            Log.c("parseRsaPublicKey: attempting X509EncodedKeySpec parsing");
+            PublicKey key = keyFactory.generatePublic(new X509EncodedKeySpec(keyBytes));
+            Log.c("parseRsaPublicKey: X509EncodedKeySpec parsing succeeded, algo=" + key.getAlgorithm());
+            return key;
+        } catch (Exception e) {
+            Log.c("parseRsaPublicKey: X509EncodedKeySpec parsing failed (" + e.getMessage() + ")");
+            throw new IllegalArgumentException("Unsupported RSA public key encoding", e);
+        }
+    }
+
+    public static boolean isSecureEnvironment(String rawCertString, String rawPublicKeyString) {
+        Log.c("isSecureEnvironment: enter, rawCertLen=" + (rawCertString == null ? "null" : rawCertString.length())
+                + ", rawPubKeyLen=" + (rawPublicKeyString == null ? "null" : rawPublicKeyString.length())
+                + ", trustedRootHexCount=" + GOOGLE_ROOT_CERTS_HEX.size());
+
+        if (rawCertString == null || rawCertString.isBlank()
+                || rawPublicKeyString == null || rawPublicKeyString.isBlank()
+                || GOOGLE_ROOT_CERTS_HEX.isEmpty()) {
+            Log.c("isSecureEnvironment: invalid/empty inputs or empty trusted roots, returning false");
+            return false;
+        }
+
+        try {
+            CertificateFactory certFactory = CertificateFactory.getInstance("X.509", BC_PROVIDER);
+
+            String[] certHexParts = rawCertString.split("\\|");
+            Log.c("isSecureEnvironment: split rawCertString into " + certHexParts.length + " certificate(s)");
+            List<X509Certificate> chain = new ArrayList<>(certHexParts.length);
+            for (int i = 0; i < certHexParts.length; i++) {
+                String hexCert = certHexParts[i];
+                byte[] der = hexStringToByteArray(hexCert.trim());
+                Log.c("isSecureEnvironment: parsing cert[" + i + "], derLength=" + der.length);
+                java.security.cert.Certificate parsed = certFactory.generateCertificate(new ByteArrayInputStream(der));
+                if (!(parsed instanceof X509Certificate)) {
+                    Log.c("isSecureEnvironment: cert[" + i + "] is not an X509Certificate (" + parsed.getClass().getName() + "), returning false");
+                    return false;
+                }
+                X509Certificate x509 = (X509Certificate) parsed;
+                Log.c("isSecureEnvironment: parsed cert[" + i + "] subject=" + x509.getSubjectX500Principal()
+                        + ", issuer=" + x509.getIssuerX500Principal());
+                chain.add(x509);
+            }
+
+            List<X509Certificate> trustedRoots = new ArrayList<>(GOOGLE_ROOT_CERTS_HEX.size());
+            for (int i = 0; i < GOOGLE_ROOT_CERTS_HEX.size(); i++) {
+                String rootHex = GOOGLE_ROOT_CERTS_HEX.get(i);
+                Certificate rootCert = certFactory.generateCertificate(
+                        new ByteArrayInputStream(hexStringToByteArray(rootHex.trim()))
+                );
+                if (rootCert instanceof X509Certificate) {
+                    X509Certificate x509Root = (X509Certificate) rootCert;
+                    Log.c("isSecureEnvironment: loaded trustedRoot[" + i + "] subject=" + x509Root.getSubjectX500Principal());
+                    trustedRoots.add(x509Root);
+                } else {
+                    Log.c("isSecureEnvironment: trustedRoot[" + i + "] is not an X509Certificate, skipping");
+                }
+            }
+            Log.c("isSecureEnvironment: total trustedRoots loaded=" + trustedRoots.size());
+
+            if (!verifyChainToTrustedRoot(chain, trustedRoots)) {
+                Log.c("isSecureEnvironment: verifyChainToTrustedRoot failed, returning false");
+                return false;
+            }
+            Log.c("isSecureEnvironment: certificate chain verified against trusted root");
+
+            X509Certificate leafCert = chain.get(0);
+            byte[] expectedPubKeyBytes = hexStringToByteArray(rawPublicKeyString.trim());
+            Log.c("isSecureEnvironment: checking leafCert public key against expected key (len=" + expectedPubKeyBytes.length + ")");
+            if (!matchesPublicKey(leafCert.getPublicKey(), expectedPubKeyBytes)) {
+                Log.c("isSecureEnvironment: matchesPublicKey failed, returning false");
+                return false;
+            }
+            Log.c("isSecureEnvironment: leafCert public key matched");
+
+            byte[] extBytes = leafCert.getExtensionValue(KEY_ATTESTATION_OID);
+            if (extBytes == null) {
+                Log.c("isSecureEnvironment: key attestation extension (" + KEY_ATTESTATION_OID + ") not found on leafCert, returning false");
+                return false;
+            }
+            Log.c("isSecureEnvironment: found key attestation extension, extBytes.length=" + extBytes.length);
+
+            boolean result = hasStrongBoxAndLockedDevice(extBytes);
+            Log.c("isSecureEnvironment: hasStrongBoxAndLockedDevice returned " + result);
+            return result;
+        } catch (Exception e) {
+            Log.c("isSecureEnvironment: exception occurred: " + e.getClass().getName() + ": " + e.getMessage());
+            e.printStackTrace();
+            return false;
+        }
+    }
+
+    private static boolean verifyChainToTrustedRoot(List<X509Certificate> chain, List<X509Certificate> trustedRoots) {
+        Log.c("verifyChainToTrustedRoot: enter, chain.size=" + chain.size() + ", trustedRoots.size=" + trustedRoots.size());
+        try {
+            for (int i = 0; i < chain.size() - 1; i++) {
+                X509Certificate current = chain.get(i);
+                X509Certificate issuer = chain.get(i + 1);
+                Log.c("verifyChainToTrustedRoot: validating cert[" + i + "] (" + current.getSubjectX500Principal()
+                        + ") against issuer cert[" + (i + 1) + "] (" + issuer.getSubjectX500Principal() + ")");
+                current.checkValidity();
+                Log.c("verifyChainToTrustedRoot: cert[" + i + "] validity period OK");
+                verifySignature(current, issuer.getPublicKey());
+                Log.c("verifyChainToTrustedRoot: cert[" + i + "] signature verified by cert[" + (i + 1) + "]");
+            }
+
+            X509Certificate topCert = chain.get(chain.size() - 1);
+            Log.c("verifyChainToTrustedRoot: checking topCert (" + topCert.getSubjectX500Principal() + ") against trustedRoots");
+            for (int i = 0; i < trustedRoots.size(); i++) {
+                X509Certificate root = trustedRoots.get(i);
+                try {
+                    Log.c("verifyChainToTrustedRoot: trying trustedRoot[" + i + "] (" + root.getSubjectX500Principal() + ")");
+                    verifySignature(topCert, root.getPublicKey());
+                    Log.c("verifyChainToTrustedRoot: topCert verified by trustedRoot[" + i + "], returning true");
+                    return true;
+                } catch (Exception ignored) {
+                    Log.c("verifyChainToTrustedRoot: trustedRoot[" + i + "] did not verify topCert (" + ignored.getMessage() + ")");
+                }
+            }
+            Log.c("verifyChainToTrustedRoot: no trusted root verified topCert, returning false");
+            return false;
+        } catch (Exception e) {
+            Log.c("verifyChainToTrustedRoot: exception during chain verification: " + e.getClass().getName() + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static void verifySignature(X509Certificate cert, PublicKey issuerKey) throws Exception {
+        Log.c("verifySignature: verifying cert=" + cert.getSubjectX500Principal() + " with issuerKey algo=" + issuerKey.getAlgorithm());
+        try {
+            cert.verify(issuerKey, BC_PROVIDER);
+            Log.c("verifySignature: verified with BC_PROVIDER");
+        } catch (Exception e) {
+            Log.c("verifySignature: BC_PROVIDER verification failed (" + e.getMessage() + "), retrying with default provider");
+            cert.verify(issuerKey);
+            Log.c("verifySignature: verified with default provider");
+        }
+    }
+
+    private static boolean matchesPublicKey(PublicKey certKey, byte[] expectedKeyBytes) {
+        Log.c("matchesPublicKey: enter, certKeyAlgo=" + certKey.getAlgorithm()
+                + ", certKeyEncodedLen=" + (certKey.getEncoded() == null ? "null" : certKey.getEncoded().length)
+                + ", expectedKeyBytesLen=" + (expectedKeyBytes == null ? "null" : expectedKeyBytes.length));
+
+        if (MessageDigest.isEqual(certKey.getEncoded(), expectedKeyBytes)) {
+            Log.c("matchesPublicKey: direct encoded key match succeeded, returning true");
+            return true;
+        }
+
+        if (certKey instanceof RSAPublicKey) {
+            try {
+                PublicKey parsedExpected = parseRsaPublicKey(expectedKeyBytes);
+                if (parsedExpected instanceof RSAPublicKey) {
+                    RSAPublicKey rsaCert = (RSAPublicKey) certKey;
+                    RSAPublicKey rsaExpected = (RSAPublicKey) parsedExpected;
+                    boolean rsaMatch = rsaCert.getModulus().equals(rsaExpected.getModulus())
+                            && rsaCert.getPublicExponent().equals(rsaExpected.getPublicExponent());
+                    Log.c("matchesPublicKey: RSAPublicKey modulus/exponent check result=" + rsaMatch);
+                    return rsaMatch;
+                }
+            } catch (Exception e) {
+                Log.c("matchesPublicKey: RSAPublicKey comparison failed (" + e.getMessage() + ")");
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean hasStrongBoxAndLockedDevice(byte[] extensionValueOctetString) throws Exception {
+        Log.c("hasStrongBoxAndLockedDevice: enter, extensionValueOctetString.length=" + extensionValueOctetString.length);
+
+        byte[] keyDescriptionDer;
+        try (ASN1InputStream outerIn = new ASN1InputStream(extensionValueOctetString)) {
+            ASN1OctetString outerOctet = (ASN1OctetString) outerIn.readObject();
+            keyDescriptionDer = outerOctet.getOctets();
+            Log.c("hasStrongBoxAndLockedDevice: unwrapped outer ASN1OctetString, keyDescriptionDer.length=" + keyDescriptionDer.length);
+        }
+
+        ASN1Sequence keyDescription;
+        try (ASN1InputStream innerIn = new ASN1InputStream(keyDescriptionDer)) {
+            ASN1Primitive obj = innerIn.readObject();
+            if (!(obj instanceof ASN1Sequence)) {
+                Log.c("hasStrongBoxAndLockedDevice: inner object is not ASN1Sequence (" + (obj == null ? "null" : obj.getClass().getName()) + "), returning false");
+                return false;
+            }
+            keyDescription = (ASN1Sequence) obj;
+            Log.c("hasStrongBoxAndLockedDevice: parsed keyDescription ASN1Sequence, size=" + keyDescription.size());
+        }
+
+        if (keyDescription.size() < 8) {
+            Log.c("hasStrongBoxAndLockedDevice: keyDescription too short, size=" + keyDescription.size());
+            return false;
+        }
+
+        ASN1Encodable secLevelObj = keyDescription.getObjectAt(1);
+        ASN1Encodable hwEnforcedObj = keyDescription.getObjectAt(7);
+
+        if (!(secLevelObj instanceof ASN1Enumerated) || !(hwEnforcedObj instanceof ASN1Sequence)) {
+            Log.c("hasStrongBoxAndLockedDevice: unexpected types at index 1 (" + secLevelObj.getClass().getSimpleName()
+                    + ") or index 7 (" + hwEnforcedObj.getClass().getSimpleName() + "), returning false");
+            return false;
+        }
+
+        int attestationSecurityLevel = ((ASN1Enumerated) secLevelObj).getValue().intValue();
+        ASN1Sequence hardwareEnforced = (ASN1Sequence) hwEnforcedObj;
+        Log.c("hasStrongBoxAndLockedDevice: attestationSecurityLevel=" + attestationSecurityLevel
+                + ", hardwareEnforced.size=" + hardwareEnforced.size());
+
+        if (attestationSecurityLevel != SECURITY_LEVEL_STRONGBOX) {
+            Log.c("hasStrongBoxAndLockedDevice: attestationSecurityLevel=" + attestationSecurityLevel
+                    + " (expected " + SECURITY_LEVEL_STRONGBOX + "), returning false");
+            return false;
+        }
+
+        for (int i = 0; i < hardwareEnforced.size(); i++) {
+            Object item = hardwareEnforced.getObjectAt(i);
+            if (item instanceof ASN1TaggedObject) {
+                ASN1TaggedObject tagged = (ASN1TaggedObject) item;
+                if (tagged.getTagNo() == TAG_AUTH_ROOT_OF_TRUST) {
+                    ASN1Primitive baseObj = tagged.getBaseObject().toASN1Primitive();
+                    Log.c("hasStrongBoxAndLockedDevice: found TAG_AUTH_ROOT_OF_TRUST at index " + i + ", baseObjType=" + baseObj.getClass().getSimpleName());
+                    ASN1Sequence rootOfTrustSeq;
+                    if (baseObj instanceof ASN1Sequence) {
+                        rootOfTrustSeq = (ASN1Sequence) baseObj;
+                    } else if (baseObj instanceof ASN1OctetString) {
+                        ASN1OctetString octets = (ASN1OctetString) baseObj;
+                        try (ASN1InputStream rotIn = new ASN1InputStream(octets.getOctets())) {
+                            ASN1Primitive rotObj = rotIn.readObject();
+                            if (!(rotObj instanceof ASN1Sequence)) {
+                                Log.c("hasStrongBoxAndLockedDevice: unwrapped RootOfTrust is not ASN1Sequence, returning false");
+                                return false;
+                            }
+                            rootOfTrustSeq = (ASN1Sequence) rotObj;
+                        }
+                    } else {
+                        Log.c("hasStrongBoxAndLockedDevice: unexpected RootOfTrust baseObjType=" + baseObj.getClass().getName() + ", returning false");
+                        return false;
+                    }
+
+                    if (rootOfTrustSeq.size() >= 2 && rootOfTrustSeq.getObjectAt(1) instanceof ASN1Boolean) {
+                        boolean isLocked = ((ASN1Boolean) rootOfTrustSeq.getObjectAt(1)).isTrue();
+                        Log.c("hasStrongBoxAndLockedDevice: deviceLocked=" + isLocked + ", returning " + isLocked);
+                        return isLocked;
+                    }
+                }
+            }
+        }
+
+        Log.c("hasStrongBoxAndLockedDevice: TAG_AUTH_ROOT_OF_TRUST not found or invalid, returning false");
+        return false;
+    }
+
+    //Key Wrapping
     public static String requestWrappedMasterKey(String publicKeyHex, byte[] AESKey) throws Exception {
         byte[] publicKeyInBytes = hexStringToByteArray(publicKeyHex);
         X509EncodedKeySpec keySpec = new X509EncodedKeySpec(publicKeyInBytes);
@@ -178,61 +451,6 @@ public class Main {
         return new DERSequence(items).getEncoded(ASN1Encoding.DER);
     }
 
-    public static boolean isSecureEnvironment(String rawCertString) {
-        try {
-            // 1. Clean the XML/List string format
-            // Your log shows: "[Base64, Base64...]"
-            String cleaned = rawCertString.trim();
-            if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
-                cleaned = cleaned.substring(1, cleaned.length() - 1);
-            }
-
-            // Split by comma and take the first one (the leaf certificate)
-            String[] certParts = cleaned.split(",");
-            String leafBase64 = certParts[0].trim();
-
-            // 2. Parse Certificate
-            byte[] decodedCert = Base64.getDecoder().decode(leafBase64);
-            CertificateFactory factory = CertificateFactory.getInstance("X.509");
-            X509Certificate cert = (X509Certificate) factory.generateCertificate(
-                    new ByteArrayInputStream(decodedCert)
-            );
-
-            // 3. Extract Attestation Extension (OID: 1.3.6.1.4.1.11129.2.1.17)
-            byte[] attestationExtension = cert.getExtensionValue("1.3.6.1.4.1.11129.2.1.17");
-            if (attestationExtension == null) return false;
-
-            // 4. Parse ASN.1 structure
-            ASN1InputStream asn1In = new ASN1InputStream(attestationExtension);
-            byte[] sequenceBytes = ((ASN1OctetString) asn1In.readObject()).getOctets();
-
-            ASN1Sequence seq = (ASN1Sequence) new ASN1InputStream(sequenceBytes).readObject();
-
-            // The Security Levels are ASN1Enumerated
-            // Index 1: attestationSecurityLevel
-            // Index 3: keymasterSecurityLevel
-            int attestationLevel = ((ASN1Enumerated) seq.getObjectAt(1)).getValue().intValue();
-            int keymasterLevel = ((ASN1Enumerated) seq.getObjectAt(3)).getValue().intValue();
-
-            // Verification: 1 = TEE, 2 = StrongBox
-            boolean isSecure = (attestationLevel >= 1 && keymasterLevel >= 1);
-
-            System.out.println("Attestation Level: " + attestationLevel);
-            System.out.println("Keymaster Level: " + keymasterLevel);
-
-            return isSecure;
-
-        } catch (Exception e) {
-            System.err.println("Security Check Error: " + e.getMessage());
-            return false;
-        }
-    }
-
-    private static int removeTagType(int tag) {
-        int kmTagTypeMask = 0x0FFFFFFF;
-        return tag & kmTagTypeMask;
-    }
-
     private static DERSequence makeAesKeyAuthList() {
         ASN1EncodableVector allPurposes = new ASN1EncodableVector();
         allPurposes.add(new ASN1Integer(KM_PURPOSE_ENCRYPT));
@@ -271,6 +489,11 @@ public class Main {
         allItems.add(noAuthRequired);
 
         return new DERSequence(allItems);
+    }
+
+    private static int removeTagType(int tag) {
+        int kmTagTypeMask = 0x0FFFFFFF;
+        return tag & kmTagTypeMask;
     }
 
     private static String bytesToHex(byte[] bytes) {

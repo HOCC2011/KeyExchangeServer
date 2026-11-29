@@ -1,7 +1,7 @@
 <component name="libraryTable">
-  <library name="bcutil-jdk18on-1.83">
+  <library name="bcprov-jdk18on-1.84">
     <CLASSES>
-      <root url="jar://$USER_HOME$/Downloads/bcutil-jdk18on-1.83.jar!/" />
+      <root url="jar://$USER_HOME$/Downloads/bcprov-jdk18on-1.84.jar!/" />
     </CLASSES>
     <JAVADOC />
     <SOURCES />
